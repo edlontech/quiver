@@ -13,7 +13,7 @@ defmodule Quiver.Conn.HTTP3 do
 
   @behaviour Quiver.Conn
 
-  @dialyzer {:nowarn_function, connect: 2, do_connect: 5, query_peer_max_streams: 2}
+  @dialyzer {:nowarn_function, connect: 2, query_peer_max_streams: 2}
 
   alias Quiver.Error.H3StreamError
   alias Quiver.Error.QUICHandshakeFailed
@@ -38,6 +38,8 @@ defmodule Quiver.Conn.HTTP3 do
     stream_id_to_ref: %{}
   ]
 
+  @type header :: {binary(), binary()} | {binary(), binary(), :never_indexed}
+
   @type t :: %__MODULE__{
           h3_conn: pid() | nil,
           host: String.t(),
@@ -61,8 +63,9 @@ defmodule Quiver.Conn.HTTP3 do
       opts
       |> build_h3_opts(host)
       |> Map.put(:sync, true)
+      |> Map.put(:connect_timeout, timeout)
 
-    case do_connect(resolve_candidates(host), port, h3_opts, timeout, :nxdomain) do
+    case :quic_h3.connect(host, port, h3_opts) do
       {:ok, h3_conn} ->
         {:ok,
          %__MODULE__{
@@ -90,21 +93,6 @@ defmodule Quiver.Conn.HTTP3 do
        origin: {scheme |> to_string() |> String.to_atom(), uri.host, uri.port},
        reason: {:invalid_scheme, scheme}
      )}
-  end
-
-  # Dial resolved candidate addresses in turn (IPv6 first), forcing the QUIC direct
-  # path. Non-final candidates get the short probe budget so an unreachable preferred
-  # family fails over quickly; the final candidate gets the full connect timeout.
-  defp do_connect([], _port, _h3_opts, _timeout, last_error), do: {:error, last_error}
-
-  defp do_connect([ip | rest], port, h3_opts, timeout, _last_error) do
-    attempt_timeout = if rest == [], do: timeout, else: min(timeout, @connect_probe_timeout)
-    h3_opts = Map.put(h3_opts, :connect_timeout, attempt_timeout)
-
-    case :quic_h3.connect(ip, port, h3_opts) do
-      {:ok, h3_conn} -> {:ok, h3_conn}
-      {:error, reason} -> do_connect(rest, port, h3_opts, timeout, reason)
-    end
   end
 
   @impl Quiver.Conn
@@ -186,7 +174,8 @@ defmodule Quiver.Conn.HTTP3 do
 
   @doc """
   Builds the HTTP/3 header list for a request: pseudo-headers in the
-  required order followed by user headers (lowercased). Rejects
+  required order followed by user headers (lowercased). Marks `authorization`,
+  `proxy-authorization` and `cookie` as never-indexed for QPACK. Rejects
   connection-specific headers forbidden by RFC 9114 §4.2.
 
   The origin is a `{scheme, host, port}` tuple. Authority omits the
@@ -204,7 +193,7 @@ defmodule Quiver.Conn.HTTP3 do
           {atom(), String.t(), :inet.port_number()},
           keyword()
         ) ::
-          {:ok, [{binary(), binary()}]} | {:error, term()}
+          {:ok, [header()]} | {:error, term()}
   def build_headers(method, path, headers, {scheme, host, port}, opts \\ []) do
     pseudo =
       [
@@ -231,7 +220,7 @@ defmodule Quiver.Conn.HTTP3 do
   `%Quiver.Conn.HTTP3{}` struct.
   """
   @spec to_h3_headers(atom(), String.t(), Quiver.Conn.headers(), t()) ::
-          {:ok, [{binary(), binary()}]} | {:error, term()}
+          {:ok, [header()]} | {:error, term()}
   def to_h3_headers(method, path, headers, %__MODULE__{host: host, port: port, scheme: scheme}) do
     build_headers(method, path, headers, {scheme, host, port})
   end
@@ -290,18 +279,17 @@ defmodule Quiver.Conn.HTTP3 do
     base
     |> maybe_put(:cacerts, Keyword.get(opts, :cacerts))
     |> maybe_put(:settings, Keyword.get(opts, :h3_settings))
-    |> Map.put(:quic_opts, build_quic_opts(Keyword.get(opts, :quic_opts), host))
+    |> Map.put(:quic_opts, build_quic_opts(opts, host))
     |> maybe_put_datagram(Keyword.get(opts, :h3_datagram_enabled, true))
   end
 
-  # Disable Happy-Eyeballs and dial the resolved literal address: the QUIC race
-  # coordinator transfers connection ownership only after the handshake completes,
-  # dropping the server's SETTINGS streams. `server_name` carries the hostname for
-  # SNI / `verify_peer` since the dialed host is an IP. See `do_connect/5`.
-  defp build_quic_opts(quic_opts, host) do
-    quic_opts
+  @doc false
+  @spec build_quic_opts(keyword(), String.t()) :: map()
+  def build_quic_opts(opts, host) do
+    opts
+    |> Keyword.get(:quic_opts)
     |> normalize_quic_opts()
-    |> Map.put(:happy_eyeballs, false)
+    |> Map.put(:connect_timeout, Keyword.get(opts, :connect_timeout, 5_000))
     |> Map.put(:server_name, to_string(host))
   end
 
@@ -320,10 +308,15 @@ defmodule Quiver.Conn.HTTP3 do
     Enum.reduce_while(headers, {:ok, []}, fn {k, v}, {:ok, acc} ->
       lower = String.downcase(to_string(k))
 
-      if lower in @forbidden_headers do
-        {:halt, {:error, {:forbidden_header, lower}}}
-      else
-        {:cont, {:ok, [{lower, to_string(v)} | acc]}}
+      cond do
+        lower in @forbidden_headers ->
+          {:halt, {:error, {:forbidden_header, lower}}}
+
+        lower in ["authorization", "proxy-authorization", "cookie"] ->
+          {:cont, {:ok, [{lower, to_string(v), :never_indexed} | acc]}}
+
+        true ->
+          {:cont, {:ok, [{lower, to_string(v)} | acc]}}
       end
     end)
     |> case do

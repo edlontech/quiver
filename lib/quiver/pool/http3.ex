@@ -369,6 +369,23 @@ defmodule Quiver.Pool.HTTP3 do
     {:keep_state_and_data, [{:reply, from, lookup_first_worker(data)}]}
   end
 
+  def connected(:info, {:connection_failed, pid, error}, data) do
+    if map_size(data.connections) == 1 and Map.has_key?(data.connections, pid) do
+      :queue.fold(
+        fn entry, _ ->
+          {from, _deadline} = entry_from_and_deadline(entry)
+          GenStateMachine.reply(from, {:error, error})
+        end,
+        :ok,
+        data.waiting
+      )
+
+      {:next_state, :idle, %{data | waiting: :queue.new(), connections: %{}}}
+    else
+      :keep_state_and_data
+    end
+  end
+
   def connected(:info, {:connection_ready, conn_pid, max}, data) do
     data = mark_connected(data, conn_pid, max)
     data = clear_early_connecting(data, conn_pid)

@@ -49,6 +49,27 @@ defmodule Quiver.Conn.HTTP3Test do
                HTTP3.to_h3_headers(:get, "/", [], conn)
     end
 
+    test "marks only credential fields as never-indexed in QPACK" do
+      fields = [
+        {"Authorization", "a"},
+        {"Proxy-Authorization", "b"},
+        {"cookie", "c"},
+        {"x-id", "d"}
+      ]
+
+      assert {:ok, headers} = HTTP3.build_headers(:get, "/", fields, {:https, "localhost", 443})
+
+      decoder = :quic_qpack.new(%{never_indexed: true})
+      {{:ok, decoded}, _} = :quic_qpack.decode(:quic_qpack.encode(headers), decoder)
+
+      assert Enum.take(decoded, -4) == [
+               {"authorization", "a", :never_indexed},
+               {"proxy-authorization", "b", :never_indexed},
+               {"cookie", "c", :never_indexed},
+               {"x-id", "d"}
+             ]
+    end
+
     test "lowercases user headers" do
       conn = %HTTP3{
         host: "h",

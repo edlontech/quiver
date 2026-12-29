@@ -26,6 +26,7 @@ defmodule Quiver.Telemetry do
   - `[:quiver, :connection, :http3, :start]` -- measurements: `system_time` | metadata: `origin, pool_pid`
   - `[:quiver, :connection, :http3, :stop]` -- measurements: `duration` | metadata: `origin, peer_max_streams`
   - `[:quiver, :connection, :http3, :exception]` -- measurements: `duration` | metadata: `origin, reason, kind`
+  - `[:quiver, :connection, :http3, :stats]` -- measurements: `bytes_sent, packets_lost, bytes_lost` | metadata: `origin`
   - `[:quiver, :connection, :http3, :draining]` -- measurements: `system_time` | metadata: `origin, last_stream_id, error_code`
 
   ## HTTP/3 Datagrams & Channels

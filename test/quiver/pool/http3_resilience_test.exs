@@ -80,11 +80,18 @@ defmodule Quiver.Pool.HTTP3ResilienceTest do
 
       %{h3_conn: h3_conn} = :sys.get_state(conn_pid) |> elem(1)
 
+      event = [:quiver, :connection, :http3, :stats]
+      attach_h3_telemetry([event])
+      origin = {:https, "localhost", server.port}
       conn_mon = Process.monitor(conn_pid)
       send(conn_pid, {:quic_h3, h3_conn, {:goaway, 1_000_000}})
 
       assert_receive {:DOWN, ^conn_mon, :process, ^conn_pid, :normal}, 1_000
       refute Process.alive?(conn_pid)
+      assert_received {:tel, ^event, stats, %{origin: ^origin}}
+      assert stats.bytes_sent > 0
+      assert is_integer(stats.packets_lost) and stats.packets_lost >= 0
+      assert is_integer(stats.bytes_lost) and stats.bytes_lost >= 0
 
       assert {:ok, %Response{status: 200}} =
                HTTP3.request(pool, :get, "/", [], nil, receive_timeout: 5_000)

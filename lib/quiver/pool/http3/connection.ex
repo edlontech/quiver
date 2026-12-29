@@ -31,7 +31,6 @@ defmodule Quiver.Pool.HTTP3.Connection do
                init: 1,
                start_connect_attempt: 1,
                cleanup_attempt: 1,
-               early_keys?: 1,
                emit_early_outcome: 1
              ]}
 
@@ -85,7 +84,7 @@ defmodule Quiver.Pool.HTTP3.Connection do
           goaway_id: non_neg_integer() | nil,
           peer_max_streams: non_neg_integer(),
           stream_idle_timeout: non_neg_integer(),
-          connect_candidates: [:inet.ip_address()],
+          connect_candidates: [:inet.ip_address() | String.t()],
           requests: map(),
           monitors: map(),
           stream_to_ref: map(),
@@ -128,8 +127,12 @@ defmodule Quiver.Pool.HTTP3.Connection do
     handshake_start = System.monotonic_time()
     emit_start(origin, pool_pid)
 
+    # The Happy Eyeballs winner is handed off only after the handshake. A ticket
+    # needs a direct dial so the worker can write while 0-RTT keys are live.
     candidates =
-      Keyword.get_lazy(opts, :connect_candidates, fn -> ConnHTTP3.resolve_candidates(host) end)
+      Keyword.get_lazy(opts, :connect_candidates, fn ->
+        if ticket, do: ConnHTTP3.resolve_candidates(host), else: [host]
+      end)
 
     data = %__MODULE__{
       origin: origin,
@@ -143,13 +146,19 @@ defmodule Quiver.Pool.HTTP3.Connection do
       connect_candidates: candidates
     }
 
-    case start_connect_attempt(data) do
-      {:connecting, data, actions} ->
-        {:ok, :connecting, data, actions}
+    # Racing addresses can block until a handshake completes. Release the pool
+    # and its supervisor before dialing.
+    if ticket do
+      case start_connect_attempt(data) do
+        {:connecting, data, actions} ->
+          {:ok, :connecting, data, actions}
 
-      {:error, reason} ->
-        emit_exception(origin, reason, handshake_start)
-        {:stop, QUICHandshakeFailed.exception(origin: origin, reason: reason)}
+        {:error, reason} ->
+          emit_exception(origin, reason, handshake_start)
+          {:stop, QUICHandshakeFailed.exception(origin: origin, reason: reason)}
+      end
+    else
+      {:ok, :connecting, data, [{:next_event, :internal, :dial}]}
     end
   end
 
@@ -158,24 +167,28 @@ defmodule Quiver.Pool.HTTP3.Connection do
   # every candidate has been exhausted.
   defp start_connect_attempt(%{connect_candidates: []}), do: {:error, :nxdomain}
 
-  defp start_connect_attempt(%{connect_candidates: [ip | rest]} = data) do
+  defp start_connect_attempt(%{connect_candidates: [target | rest]} = data) do
     {_scheme, _host, port} = data.origin
 
-    case :quic_h3.connect(ip, port, data.connect_h3_opts) do
+    case :quic_h3.connect(target, port, data.connect_h3_opts) do
       {:ok, h3_conn} ->
         mon = Process.monitor(h3_conn)
+        quic_conn = :quic_h3.get_quic_conn(h3_conn)
 
         data = %{
           data
           | h3_conn: h3_conn,
             h3_conn_mon: mon,
-            quic_conn: :quic_h3.get_quic_conn(h3_conn),
+            quic_conn: quic_conn,
             connect_candidates: rest,
-            early_capable: data.session_ticket != nil and early_keys?(h3_conn)
+            early_capable: data.session_ticket != nil and :quic.has_early_keys(quic_conn)
         }
 
         {:connecting, data,
          [{:state_timeout, attempt_timeout(data.config, rest), :connect_timeout}]}
+
+      {:error, reason} when rest == [] ->
+        {:error, reason}
 
       {:error, _reason} ->
         start_connect_attempt(%{data | connect_candidates: rest})
@@ -263,6 +276,33 @@ defmodule Quiver.Pool.HTTP3.Connection do
 
   defp connect_timeout(config), do: Keyword.get(config, :connect_timeout, 5_000)
 
+  @impl true
+  def terminate(_reason, state, %{quic_conn: conn, origin: origin})
+      when state in [:connected, :draining] and is_pid(conn) do
+    # get_stats/1 waits indefinitely. Never let a stalled transport block shutdown.
+    task = Task.async(fn -> transport_stats(conn) end)
+
+    case Task.yield(task, 100) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, stats}} ->
+        :telemetry.execute(
+          Telemetry.connection_http3_event_prefix() ++ [:stats],
+          Map.take(stats, [:bytes_sent, :packets_lost, :bytes_lost]),
+          %{origin: origin}
+        )
+
+      _ ->
+        :ok
+    end
+  end
+
+  def terminate(_reason, _state, _data), do: :ok
+
+  defp transport_stats(conn) do
+    :quic.get_stats(conn)
+  catch
+    :exit, _ -> {:error, :closed}
+  end
+
   defp emit_start(origin, pool_pid) do
     :telemetry.execute(
       [:quiver, :connection, :http3, :start],
@@ -309,34 +349,12 @@ defmodule Quiver.Pool.HTTP3.Connection do
     base
     |> maybe_put(:cacerts, Keyword.get(config, :cacerts))
     |> maybe_put(:settings, Keyword.get(config, :h3_settings))
-    |> Map.put(:quic_opts, build_quic_opts(config, ticket, host))
+    |> Map.put(:quic_opts, maybe_put_ticket(ConnHTTP3.build_quic_opts(config, host), ticket))
     |> maybe_put_datagram(Keyword.get(config, :h3_datagram_enabled, true))
   end
 
-  # We resolve the origin and dial a single literal address ourselves (see
-  # `resolve_candidates/1`), so Happy-Eyeballs is disabled in the QUIC layer: its
-  # race coordinator hands the connection to the H3 process only after the handshake
-  # completes, which drops the server's control/QPACK (SETTINGS) streams and strands
-  # the handshake in `h3_connecting`. `server_name` carries the real hostname for SNI
-  # and `verify_peer` since the dialed host is a literal IP.
-  defp build_quic_opts(config, ticket, host) do
-    config
-    |> Keyword.get(:quic_opts)
-    |> normalize_quic_opts()
-    |> Map.put(:happy_eyeballs, false)
-    |> Map.put(:server_name, to_string(host))
-    |> maybe_put_ticket(ticket)
-  end
-
-  defp normalize_quic_opts(opts) when is_map(opts), do: opts
-  defp normalize_quic_opts(_), do: %{}
-
   defp maybe_put_ticket(opts, nil), do: opts
   defp maybe_put_ticket(opts, ticket), do: Map.put(opts, :session_ticket, ticket)
-
-  defp early_keys?(h3_conn) do
-    :quic.has_early_keys(:quic_h3.get_quic_conn(h3_conn))
-  end
 
   defp maybe_put(map, _k, nil), do: map
   defp maybe_put(map, _k, :default), do: map
@@ -350,10 +368,23 @@ defmodule Quiver.Pool.HTTP3.Connection do
 
   def connecting(:enter, _old, _data), do: :keep_state_and_data
 
+  def connecting(:internal, :dial, data) do
+    case start_connect_attempt(data) do
+      {:connecting, data, actions} ->
+        {:keep_state, data, actions}
+
+      {:error, reason} ->
+        emit_exception(data.origin, reason, data.handshake_start)
+        error = QUICHandshakeFailed.exception(origin: data.origin, reason: reason)
+        if data.pool_pid, do: send(data.pool_pid, {:connection_failed, self(), error})
+        {:stop, :normal, data}
+    end
+  end
+
   def connecting(:info, {:quic_h3, h3_conn, :connected}, %{h3_conn: h3_conn} = data) do
     fallback = Keyword.get(data.config, :initial_max_streams, 100)
     peer = ConnHTTP3.query_peer_max_streams(h3_conn, fallback)
-    emit_early_outcome(data)
+    data = emit_early_outcome(data)
     Enum.each(Enum.reverse(data.pending_during_connect), &send(self(), &1))
     data = drain_replay_queue(%{data | peer_max_streams: peer, pending_during_connect: []})
     {:next_state, :connected, data}
@@ -819,7 +850,8 @@ defmodule Quiver.Pool.HTTP3.Connection do
     {caller_pid, _tag} = from
 
     with {:ok, h3_headers} <- ConnHTTP3.build_headers(method, path, headers, data.origin),
-         {:ok, sid, task_pid} <- open_stream(data.h3_conn, inject_early_data(h3_headers), body) do
+         {:ok, sid, task_pid} <-
+           open_stream(data.h3_conn, inject_early_data(h3_headers), body, %{early_data: true}) do
       ref = make_ref()
       mon = Process.monitor(caller_pid)
 
@@ -856,16 +888,18 @@ defmodule Quiver.Pool.HTTP3.Connection do
 
   defp inject_early_data(h3_headers), do: h3_headers ++ [{<<"early-data">>, <<"1">>}]
 
-  defp open_stream(pid, h3_headers, {:stream, enum}) do
-    with {:ok, sid} <- :quic_h3.request(pid, h3_headers, %{end_stream: false}) do
+  defp open_stream(pid, h3_headers, body, opts \\ %{})
+
+  defp open_stream(pid, h3_headers, {:stream, enum}, opts) do
+    with {:ok, sid} <- :quic_h3.request(pid, h3_headers, Map.put(opts, :end_stream, false)) do
       worker = self()
       {:ok, task_pid} = Task.start_link(fn -> stream_enumerable(worker, sid, enum) end)
       {:ok, sid, task_pid}
     end
   end
 
-  defp open_stream(pid, h3_headers, body) do
-    opts = if empty_body?(body), do: %{}, else: %{end_stream: false}
+  defp open_stream(pid, h3_headers, body, opts) do
+    opts = if empty_body?(body), do: opts, else: Map.put(opts, :end_stream, false)
 
     with {:ok, sid} <- :quic_h3.request(pid, h3_headers, opts),
          :ok <- send_body_or_cancel(pid, sid, body) do
@@ -1466,15 +1500,23 @@ defmodule Quiver.Pool.HTTP3.Connection do
     )
   end
 
-  defp emit_early_outcome(%{early_capable: false}), do: :ok
+  defp emit_early_outcome(%{session_ticket: nil} = data), do: data
 
   defp emit_early_outcome(data) do
     count = count_early(data)
 
     case :quic_h3.early_data_accepted(data.h3_conn) do
-      true -> emit_early_accepted(data, count)
-      false -> emit_early_rejected(data, count, :early_data_rejected)
-      :unknown -> :ok
+      true ->
+        # QUIC can discard the early keys before our first probe on fast handshakes.
+        emit_early_accepted(data, count)
+        %{data | early_capable: true}
+
+      false when data.early_capable ->
+        emit_early_rejected(data, count, :early_data_rejected)
+        data
+
+      _ ->
+        data
     end
   end
 

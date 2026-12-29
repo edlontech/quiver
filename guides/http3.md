@@ -77,6 +77,15 @@ HTTP/3 over HTTP CONNECT-style proxies is not supported in v1. Combining
 `Quiver.Error.InvalidPoolOpts` at validation time. MASQUE (RFC 9484) support
 is a likely future addition; track the project changelog.
 
+### Address selection and credentials
+
+Fresh connections use QUIC's Happy Eyeballs address racing. When resuming
+with a ticket, the pool tries resolved addresses directly, IPv6 first, so it
+can send eligible requests before the handshake finishes.
+
+Quiver marks `authorization`, `proxy-authorization`, and `cookie` as
+never-indexed in outgoing HTTP/3 requests to keep them out of QPACK tables.
+
 ### 0-RTT early data
 
 With `early_data: true` on a `protocol: :http3` pool, Quiver caches the
@@ -250,11 +259,16 @@ pool queue events, HTTP/3 emits connection-level events under
 | `[:quiver, :connection, :http3, :start]` | `system_time` | `origin`, `pool_pid` |
 | `[:quiver, :connection, :http3, :stop]` | `duration` | `origin`, `peer_max_streams` |
 | `[:quiver, :connection, :http3, :exception]` | `duration` | `origin`, `reason`, `kind` |
+| `[:quiver, :connection, :http3, :stats]` | `bytes_sent`, `packets_lost`, `bytes_lost` | `origin` |
 | `[:quiver, :connection, :http3, :draining]` | `system_time` | `origin`, `last_stream_id`, `error_code` |
 | `[:quiver, :connection, :http3, :ticket_received]` | `lifetime`, `max_early_data` | `origin` |
 | `[:quiver, :connection, :http3, :early_data, :sent]` | `count` | `origin`, `stream_id` |
 | `[:quiver, :connection, :http3, :early_data, :accepted]` | `count` | `origin` |
 | `[:quiver, :connection, :http3, :early_data, :rejected]` | `count` | `origin`, `reason` (`:early_data_rejected` \| `:too_early_425`) |
+
+`:stats` reports connection totals when a pooled worker shuts down, if the
+transport is still available. `bytes_sent` includes retransmissions and probes.
+Loss counters include packets declared lost even if acknowledged later.
 
 `:ticket_received` fires when a session ticket is cached. `:early_data, :sent`
 fires when a request is issued over 0-RTT. `:early_data, :accepted` fires when

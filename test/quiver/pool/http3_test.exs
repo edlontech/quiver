@@ -27,6 +27,16 @@ defmodule Quiver.Pool.HTTP3Test do
              HTTP3.request(pool, :get, "/", [], nil, receive_timeout: 5_000)
   end
 
+  test "a failed address race returns the handshake error to queued callers", %{config: config} do
+    {:ok, socket} = :gen_udp.open(0, [:binary, active: false])
+    {:ok, port} = :inet.port(socket)
+    opts = Keyword.merge(config, connect_timeout: 150, checkout_timeout: 1_000)
+    {:ok, pool} = HTTP3.start_link(origin: {:https, "localhost", port}, pool_opts: opts)
+
+    assert {:error, %Quiver.Error.QUICHandshakeFailed{}} =
+             HTTP3.request(pool, :get, "/", [], nil, receive_timeout: 2_000)
+  end
+
   test "concurrent requests on the same connection", %{server: server, config: config} do
     {:ok, pool} =
       HTTP3.start_link(origin: {:https, "localhost", server.port}, pool_opts: config)

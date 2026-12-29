@@ -46,6 +46,25 @@ defmodule Quiver.Pool.HTTP3.ConnectionTest do
     ref
   end
 
+  test "a fresh connection races localhost addresses and preserves the hostname", %{
+    server: server,
+    config: config
+  } do
+    {:ok, pid} =
+      Connection.start_link(
+        origin: {:https, "localhost", server.port},
+        config: config,
+        pool_pid: self()
+      )
+
+    # The IPv4 listener should win before the old sequential IPv6 probe expires.
+    assert_receive {:connection_ready, ^pid, _}, 1_200
+    quic = pid |> Connection.get_h3_conn() |> :quic_h3.get_quic_conn()
+    assert {:ok, "localhost"} = :quic.server_name(quic)
+    ref = send_forward_request(pid, :get, "/echo/ready")
+    assert_receive {^ref, {:ok, %Response{body: "ready"}}}, 1_000
+  end
+
   test "buffered GET round-trip", %{server: server, config: config} do
     {:ok, pid} =
       Connection.start_link(

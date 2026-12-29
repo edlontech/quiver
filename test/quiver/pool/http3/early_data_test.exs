@@ -1,7 +1,29 @@
 defmodule Quiver.Pool.HTTP3.EarlyDataTest do
   use ExUnit.Case, async: true
 
+  alias Quiver.Pool.HTTP3.Connection
   alias Quiver.Pool.HTTP3.EarlyData
+
+  test "an opted-in POST passes the 0-RTT override to HTTP/3 without closing the body" do
+    # Capture the request before a real handshake could race ahead of it.
+    client = self()
+
+    h3 =
+      spawn_link(fn ->
+        receive do
+          {:"$gen_call", from, {:request, headers, opts}} ->
+            send(client, {:request, headers, opts})
+            GenServer.reply(from, {:error, :not_connected})
+        end
+      end)
+
+    state = %Connection{origin: {:https, "localhost", 443}, h3_conn: h3, early_capable: true}
+    msg = {:forward_early_request, {client, make_ref()}, :post, "/", [], "body", 5_000}
+    Connection.connecting(:info, msg, state)
+
+    assert_received {:request, headers, %{early_data: true, end_stream: false}}
+    assert {"early-data", "1"} in headers
+  end
 
   describe "enabled?/1" do
     test "true only when pool config has early_data: true" do
